@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let storage = build_storage(&config)?;
-    let state = Arc::new(AppState::new(config.clone(), storage));
+    let state = Arc::new(AppState::try_new(config.clone(), storage)?);
 
     let _cleanup = spawn_cleanup_task(state.clone())?;
 

@@ -62,7 +62,30 @@ pub struct Config {
     pub rate_limit_per_minute: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub request_ttl_ms: Option<u64>,
+    pub channel_ttl_ms: Option<u64>,
+    pub cleanup_interval: Duration,
+}
+
 impl Config {
+    pub fn validate(&self) -> Result<RuntimeConfig, String> {
+        let request_ttl_ms = self.request_ttl_duration()?.map(|d| d.as_millis() as u64);
+        let channel_ttl_ms = self.channel_ttl_duration()?.map(|d| d.as_millis() as u64);
+        let interval = self.cleanup_interval_duration()?;
+        let cleanup_interval = if interval < Duration::from_secs(1) {
+            Duration::from_secs(1)
+        } else {
+            interval
+        };
+        Ok(RuntimeConfig {
+            request_ttl_ms,
+            channel_ttl_ms,
+            cleanup_interval,
+        })
+    }
+
     pub fn request_ttl_duration(&self) -> Result<Option<Duration>, String> {
         parse_optional_duration(&self.request_ttl)
     }

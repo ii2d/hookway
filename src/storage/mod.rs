@@ -70,3 +70,163 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tempfile::NamedTempFile;
+
+    use super::*;
+    use crate::models::BodyEncoding;
+    use crate::storage::memory::MemoryStorage;
+    use crate::storage::sqlite::SqliteStorage;
+
+    fn sample_req(request_id: &str, received_at: u64) -> NewWebhookRequest {
+        NewWebhookRequest {
+            request_id: request_id.to_string(),
+            method: "POST".to_string(),
+            path: "/hook".to_string(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: "payload".to_string(),
+            body_encoding: BodyEncoding::Utf8,
+            received_at,
+            sync_reply: false,
+        }
+    }
+
+    async fn run_storage_contract_suite(storage: Arc<dyn Storage>) {
+        // 1. Missing channel errors across all operations
+        assert!(matches!(
+            storage.verify_channel("missing").await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.delete_channel("missing").await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.fetch_pending("missing", None, 10, false).await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.ack("missing", None, None).await,
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage
+                .push_request("missing", sample_req("r0", now_ms()), 10)
+                .await,
+            Err(StorageError::NotFound)
+        ));
+
+        // 2. Create channel, push up to queue limit, and enforce MaxRequestsReached
+        let info = storage
+            .ensure_channel(
+                "ch1",
+                ChannelOptions {
+                    max_requests: Some(3),
+                    ttl_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(info.created);
+
+        let now = now_ms();
+        let r1 = storage
+            .push_request("ch1", sample_req("r1", now), 2)
+            .await
+            .unwrap();
+        let r2 = storage
+            .push_request("ch1", sample_req("r2", now), 2)
+            .await
+            .unwrap();
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r2.seq, 2);
+
+        // QueueFull when max_queue=2
+        assert!(matches!(
+            storage
+                .push_request("ch1", sample_req("r3", now), 2)
+                .await,
+            Err(StorageError::QueueFull)
+        ));
+
+        // Fetch without auto_ack, then manual ack
+        let pending = storage
+            .fetch_pending("ch1", None, 10, false)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            storage.ack("ch1", Some(vec![1]), None).await.unwrap(),
+            1
+        );
+        let pending = storage
+            .fetch_pending("ch1", Some(1), 10, true)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].seq, 2);
+
+        // Now queue is empty; push 3rd request (total_received reaches 3)
+        storage
+            .push_request("ch1", sample_req("r3", now), 2)
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage
+                .push_request("ch1", sample_req("r4", now), 2)
+                .await,
+            Err(StorageError::MaxRequestsReached)
+        ));
+
+        // 3. Cleanup counts cascaded requests when an expired channel is removed
+        storage
+            .ensure_channel(
+                "ch_exp",
+                ChannelOptions {
+                    max_requests: None,
+                    ttl_ms: Some(1_000),
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .push_request("ch_exp", sample_req("e1", now), 10)
+            .await
+            .unwrap();
+        storage
+            .push_request("ch_exp", sample_req("e2", now), 10)
+            .await
+            .unwrap();
+
+        let stats = storage
+            .cleanup_expired(now + 5_000, None, None)
+            .await
+            .unwrap();
+        assert_eq!(stats.removed_channels, 1);
+        assert_eq!(stats.removed_requests, 2);
+        assert!(matches!(
+            storage.fetch_pending("ch_exp", None, 10, false).await,
+            Err(StorageError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_storage_satisfies_contract() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        run_storage_contract_suite(storage).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_storage_satisfies_contract() {
+        let tmp = NamedTempFile::new().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open(tmp.path().to_str().unwrap()).unwrap());
+        run_storage_contract_suite(storage).await;
+    }
+}

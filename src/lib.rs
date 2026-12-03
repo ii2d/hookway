@@ -6,7 +6,6 @@ pub mod state;
 pub mod storage;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{any, get, post};
@@ -58,20 +57,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub fn spawn_cleanup_task(state: Arc<AppState>) -> Result<tokio::task::JoinHandle<()>, String> {
-    let request_ttl_ms = state
-        .config
-        .request_ttl_duration()?
-        .map(|d| d.as_millis() as u64);
-    let channel_ttl_ms = state
-        .config
-        .channel_ttl_duration()?
-        .map(|d| d.as_millis() as u64);
-    let interval = state.config.cleanup_interval_duration()?;
-    let interval = if interval < Duration::from_secs(1) {
-        Duration::from_secs(1)
-    } else {
-        interval
-    };
+    let request_ttl_ms = state.runtime.request_ttl_ms;
+    let channel_ttl_ms = state.runtime.channel_ttl_ms;
+    let interval = state.runtime.cleanup_interval;
 
     Ok(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);

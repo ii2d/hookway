@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 
 use crate::models::{
-    ChannelOptions, CleanupStats, NewWebhookRequest, WebhookReply, WebhookRequest,
+    ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookReply, WebhookRequest,
 };
 use crate::storage::{Storage, StorageError};
 
@@ -74,11 +74,11 @@ impl Relay {
         &self,
         channel_id: &str,
         opts: ChannelOptions,
-    ) -> Result<(), StorageError> {
+    ) -> Result<ChannelInfo, StorageError> {
         self.storage.ensure_channel(channel_id, opts).await
     }
 
-    pub async fn verify_channel(&self, channel_id: &str) -> Result<(), StorageError> {
+    pub async fn verify_channel(&self, channel_id: &str) -> Result<ChannelInfo, StorageError> {
         self.storage.verify_channel(channel_id).await
     }
 
@@ -203,7 +203,7 @@ impl Relay {
         channel_id: &str,
         seqs: Option<Vec<u64>>,
         up_to_seq: Option<u64>,
-    ) -> Result<usize, StorageError> {
+    ) -> Result<u64, StorageError> {
         self.storage.ack(channel_id, seqs, up_to_seq).await
     }
 

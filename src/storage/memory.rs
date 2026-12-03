@@ -161,8 +161,15 @@ impl Storage for MemoryStorage {
         limit: usize,
         auto_ack: bool,
     ) -> Result<Vec<WebhookRequest>, StorageError> {
+        let now = now_ms();
         let mut guard = self.channels.write().await;
         let entry = guard.get_mut(channel_id).ok_or(StorageError::NotFound)?;
+        if let Some(exp) = entry.expires_at
+            && exp <= now
+        {
+            guard.remove(channel_id);
+            return Err(StorageError::ChannelExpired);
+        }
         let min_seq = after_seq.unwrap_or(0);
 
         let mut results = Vec::new();
@@ -191,8 +198,15 @@ impl Storage for MemoryStorage {
         seqs: Option<Vec<u64>>,
         up_to_seq: Option<u64>,
     ) -> Result<u64, StorageError> {
+        let now = now_ms();
         let mut guard = self.channels.write().await;
         let entry = guard.get_mut(channel_id).ok_or(StorageError::NotFound)?;
+        if let Some(exp) = entry.expires_at
+            && exp <= now
+        {
+            guard.remove(channel_id);
+            return Err(StorageError::ChannelExpired);
+        }
         let before = entry.queue.len();
 
         if let Some(list) = seqs {

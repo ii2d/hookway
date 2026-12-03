@@ -7,7 +7,7 @@ use rand::Rng;
 use rand::distributions::Alphanumeric;
 use tokio::sync::Mutex;
 
-use crate::config::Config;
+use crate::config::{Config, RuntimeConfig};
 use crate::relay::Relay;
 use crate::storage::Storage;
 
@@ -49,23 +49,30 @@ impl RateLimiter {
 
 pub struct AppState {
     pub config: Config,
+    pub runtime: RuntimeConfig,
     pub rate_limiter: RateLimiter,
     pub relay: Relay,
 }
 
 impl AppState {
-    pub fn new(config: Config, storage: Arc<dyn Storage>) -> Self {
+    pub fn try_new(config: Config, storage: Arc<dyn Storage>) -> Result<Self, String> {
+        let runtime = config.validate()?;
         let rate_limiter = RateLimiter::new(config.rate_limit_per_minute);
         let relay = Relay::new(
             storage,
             config.max_queue_per_channel,
             Duration::from_secs(config.sync_reply_timeout_secs),
         );
-        Self {
+        Ok(Self {
             config,
+            runtime,
             rate_limiter,
             relay,
-        }
+        })
+    }
+
+    pub fn new(config: Config, storage: Arc<dyn Storage>) -> Self {
+        Self::try_new(config, storage).expect("invalid config")
     }
 }
 

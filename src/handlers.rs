@@ -48,6 +48,55 @@ pub struct WebhookQuery {
     pub sync: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct DeleteQuery {
+    pub listen: Option<bool>,
+    pub token: Option<String>,
+    pub sync: Option<bool>,
+}
+
+/// Validated channel ID extractor so single-parameter routes cannot skip ID validation.
+pub struct ValidChannelId(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ValidChannelId {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(id) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "invalid channel id"))?;
+        validate_channel_id(&id)?;
+        Ok(ValidChannelId(id))
+    }
+}
+
+fn validate_channel_id(id: &str) -> Result<(), Response> {
+    if is_valid_channel_id(id) {
+        Ok(())
+    } else {
+        Err(json_error(StatusCode::BAD_REQUEST, "invalid channel id"))
+    }
+}
+
+async fn authorize_listener(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<(), Response> {
+    if !check_server_token(state, headers, query_token) {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "invalid token"));
+    }
+    let ip = client_ip(headers, connect_info);
+    if !state.rate_limiter.check(ip).await {
+        return Err(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
@@ -176,12 +225,7 @@ fn base_url(state: &AppState, headers: &HeaderMap) -> String {
 }
 
 fn build_channel_options(state: &AppState, query: &PollQuery) -> ChannelOptions {
-    let server_ttl_ms = state
-        .config
-        .channel_ttl_duration()
-        .ok()
-        .flatten()
-        .map(|d| d.as_millis() as u64);
+    let server_ttl_ms = state.runtime.channel_ttl_ms;
 
     let req_ttl_ms = query.ttl.filter(|&t| t > 0).map(|t| t.saturating_mul(1000));
 
@@ -343,40 +387,19 @@ pub async fn channel_get_or_webhook(
     let timeout_secs = query.timeout.unwrap_or(30).min(max_timeout);
 
     match state
-        .storage
-        .fetch_pending(&id, query.after, limit, auto_ack)
+        .relay
+        .poll_pending(
+            &id,
+            query.after,
+            limit,
+            auto_ack,
+            Duration::from_secs(timeout_secs),
+        )
         .await
     {
-        Ok(reqs) if !reqs.is_empty() => {
-            return Json(json!({ "requests": reqs })).into_response();
-        }
-        Ok(_) => {}
-        Err(err) => return map_storage_error(err),
-    }
-
-    if timeout_secs == 0 {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-
-    let hub = state.hub(&id).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-    loop {
-        let notified = hub.notify.notified();
-        tokio::select! {
-            _ = notified => {
-                match state.storage.fetch_pending(&id, query.after, limit, auto_ack).await {
-                    Ok(reqs) if !reqs.is_empty() => {
-                        return Json(json!({ "requests": reqs })).into_response();
-                    }
-                    Ok(_) => continue,
-                    Err(err) => return map_storage_error(err),
-                }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                return StatusCode::NO_CONTENT.into_response();
-            }
-        }
+        Ok(reqs) if !reqs.is_empty() => Json(json!({ "requests": reqs })).into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_storage_error(err),
     }
 }
 
@@ -387,25 +410,10 @@ async fn build_sse_response(
     after_seq: Option<u64>,
     auto_ack: bool,
 ) -> Response {
-    let hub = state.hub(&channel_id).await;
-    let rx = hub.tx.subscribe();
-    let pending = state
-        .storage
-        .fetch_pending(&channel_id, after_seq, 100, auto_ack)
-        .await
-        .unwrap_or_default();
-
+    let subscription = state.relay.subscribe(&channel_id, after_seq, auto_ack).await;
     let heartbeat = Duration::from_secs(state.config.heartbeat_secs.max(5));
 
-    let stream = async_stream_sse(
-        state,
-        channel_id,
-        ready_payload,
-        pending,
-        rx,
-        after_seq.unwrap_or(0),
-        auto_ack,
-    );
+    let stream = async_stream_sse(ready_payload, subscription);
 
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(heartbeat).text("keepalive"))
@@ -413,23 +421,13 @@ async fn build_sse_response(
 }
 
 fn async_stream_sse(
-    state: Arc<AppState>,
-    channel_id: String,
     ready_payload: serde_json::Value,
-    pending: Vec<WebhookRequest>,
-    rx: broadcast::Receiver<WebhookRequest>,
-    initial_after: u64,
-    auto_ack: bool,
+    subscription: ChannelSubscription,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     futures::stream::unfold(
         SseState {
-            state,
-            channel_id,
             ready_payload: Some(ready_payload),
-            pending: pending.into_iter().collect(),
-            rx,
-            last_seq: initial_after,
-            auto_ack,
+            subscription,
         },
         |mut st| async move {
             if let Some(ready) = st.ready_payload.take() {
@@ -437,70 +435,20 @@ fn async_stream_sse(
                 return Some((Ok(ev), st));
             }
 
-            if let Some(req) = st.pending.pop_front() {
-                st.last_seq = st.last_seq.max(req.seq);
-                let data = serde_json::to_string(&req).unwrap_or_default();
-                let ev = Event::default()
-                    .id(req.seq.to_string())
-                    .event("webhook")
-                    .data(data);
-                return Some((Ok(ev), st));
-            }
-
-            loop {
-                match st.rx.recv().await {
-                    Ok(req) => {
-                        if req.seq <= st.last_seq {
-                            continue;
-                        }
-                        st.last_seq = req.seq;
-                        if st.auto_ack {
-                            let _ = st
-                                .state
-                                .storage
-                                .ack(&st.channel_id, Some(vec![req.seq]), None)
-                                .await;
-                        }
-                        let data = serde_json::to_string(&req).unwrap_or_default();
-                        let ev = Event::default()
-                            .id(req.seq.to_string())
-                            .event("webhook")
-                            .data(data);
-                        return Some((Ok(ev), st));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let missed = st
-                            .state
-                            .storage
-                            .fetch_pending(&st.channel_id, Some(st.last_seq), 100, st.auto_ack)
-                            .await
-                            .unwrap_or_default();
-                        st.pending.extend(missed);
-                        if let Some(req) = st.pending.pop_front() {
-                            st.last_seq = st.last_seq.max(req.seq);
-                            let data = serde_json::to_string(&req).unwrap_or_default();
-                            let ev = Event::default()
-                                .id(req.seq.to_string())
-                                .event("webhook")
-                                .data(data);
-                            return Some((Ok(ev), st));
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
+            let req = st.subscription.next_request().await?;
+            let data = serde_json::to_string(&req).unwrap_or_default();
+            let ev = Event::default()
+                .id(req.seq.to_string())
+                .event("webhook")
+                .data(data);
+            Some((Ok(ev), st))
         },
     )
 }
 
 struct SseState {
-    state: Arc<AppState>,
-    channel_id: String,
     ready_payload: Option<serde_json::Value>,
-    pending: std::collections::VecDeque<WebhookRequest>,
-    rx: broadcast::Receiver<WebhookRequest>,
-    last_seq: u64,
-    auto_ack: bool,
+    subscription: ChannelSubscription,
 }
 
 async fn handle_ws(
@@ -510,27 +458,11 @@ async fn handle_ws(
     after_seq: Option<u64>,
     auto_ack: bool,
 ) {
-    let hub = state.hub(&channel_id).await;
-    let mut rx = hub.tx.subscribe();
-    let mut last_seq = after_seq.unwrap_or(0);
+    let mut subscription = state.relay.subscribe(&channel_id, after_seq, auto_ack).await;
 
     let ready_msg = json!({ "type": "ready", "id": channel_id }).to_string();
     if socket.send(Message::Text(ready_msg.into())).await.is_err() {
         return;
-    }
-
-    let pending = state
-        .storage
-        .fetch_pending(&channel_id, after_seq, 100, auto_ack)
-        .await
-        .unwrap_or_default();
-
-    for req in pending {
-        last_seq = last_seq.max(req.seq);
-        let msg = json!({ "type": "webhook", "data": req }).to_string();
-        if socket.send(Message::Text(msg.into())).await.is_err() {
-            return;
-        }
     }
 
     let mut ping_interval =
@@ -544,36 +476,13 @@ async fn handle_ws(
                     break;
                 }
             }
-            res = rx.recv() => {
-                match res {
-                    Ok(req) => {
-                        if req.seq <= last_seq {
-                            continue;
-                        }
-                        last_seq = req.seq;
-                        if auto_ack {
-                            let _ = state.storage.ack(&channel_id, Some(vec![req.seq]), None).await;
-                        }
-                        let msg = json!({ "type": "webhook", "data": req }).to_string();
-                        if socket.send(Message::Text(msg.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let missed = state
-                            .storage
-                            .fetch_pending(&channel_id, Some(last_seq), 100, auto_ack)
-                            .await
-                            .unwrap_or_default();
-                        for req in missed {
-                            last_seq = last_seq.max(req.seq);
-                            let msg = json!({ "type": "webhook", "data": req }).to_string();
-                            if socket.send(Message::Text(msg.into())).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+            req = subscription.next_request() => {
+                let Some(req) = req else {
+                    break;
+                };
+                let msg = json!({ "type": "webhook", "data": req }).to_string();
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
                 }
             }
             incoming = socket.recv() => {
@@ -584,12 +493,12 @@ async fn handle_ws(
                                 Some("ack") => {
                                     let seqs = val.get("seqs").and_then(|v| serde_json::from_value::<Vec<u64>>(v.clone()).ok());
                                     let up_to = val.get("up_to_seq").and_then(|v| v.as_u64());
-                                    let _ = state.storage.ack(&channel_id, seqs, up_to).await;
+                                    let _ = state.relay.ack(&channel_id, seqs, up_to).await;
                                 }
                                 Some("reply") => {
                                     if let Ok(reply) = serde_json::from_value::<WebhookReply>(val) {
                                         let rid = reply.request_id.clone();
-                                        let _ = state.resolve_reply(&channel_id, rid.as_deref(), reply).await;
+                                        let _ = state.relay.resolve_reply(&channel_id, rid.as_deref(), reply).await;
                                     }
                                 }
                                 _ => {}
@@ -629,11 +538,8 @@ pub async fn channel_delete_or_webhook(
         if !check_server_token(&state, &headers, None) {
             return json_error(StatusCode::UNAUTHORIZED, "invalid token");
         }
-        return match state.storage.delete_channel(&id).await {
-            Ok(()) => {
-                state.remove_hub(&id).await;
-                StatusCode::NO_CONTENT.into_response()
-            }
+        return match state.relay.delete_channel(&id).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(err) => map_storage_error(err),
         };
     }
@@ -775,54 +681,26 @@ async fn handle_incoming_webhook(
         sync_reply,
     };
 
-    let rx_reply = if sync_reply {
-        Some(state.register_reply(&id, &request_id).await)
-    } else {
-        None
-    };
-
-    let pushed = match state
-        .storage
-        .push_request(&id, new_req, state.config.max_queue_per_channel)
-        .await
-    {
-        Ok(item) => item,
-        Err(err) => {
-            if sync_reply {
-                state.clear_reply(&request_id).await;
-            }
-            return map_storage_error(err);
+    match state.relay.ingest_webhook(&id, new_req).await {
+        Ok(IngestOutcome::Accepted(pushed)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "request_id": pushed.request_id,
+                "seq": pushed.seq,
+            })),
+        )
+            .into_response(),
+        Ok(IngestOutcome::Reply(reply)) => build_sync_reply_response(reply),
+        Err(IngestError::Storage(err)) => map_storage_error(err),
+        Err(IngestError::ReplyChannelClosed) => {
+            json_error(StatusCode::BAD_GATEWAY, "reply channel closed")
         }
-    };
-
-    state.publish(&id, &pushed).await;
-
-    if let Some(rx) = rx_reply {
-        let timeout = Duration::from_secs(state.config.sync_reply_timeout_secs.max(1));
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(reply)) => return build_sync_reply_response(reply),
-            Ok(Err(_)) => {
-                return json_error(StatusCode::BAD_GATEWAY, "reply channel closed");
-            }
-            Err(_) => {
-                state.clear_reply(&request_id).await;
-                return json_error(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "timed out waiting for script reply",
-                );
-            }
-        }
+        Err(IngestError::ReplyTimeout) => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timed out waiting for script reply",
+        ),
     }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "ok": true,
-            "request_id": pushed.request_id,
-            "seq": pushed.seq,
-        })),
-    )
-        .into_response()
 }
 
 fn build_sync_reply_response(reply: WebhookReply) -> Response {
@@ -857,9 +735,6 @@ pub async fn ack_handler(
     if !check_server_token(&state, &headers, None) {
         return json_error(StatusCode::UNAUTHORIZED, "invalid token");
     }
-    if let Err(err) = state.storage.verify_channel(&id).await {
-        return map_storage_error(err);
-    }
 
     let parsed: AckBody = if body.is_empty() {
         AckBody::default()
@@ -870,7 +745,7 @@ pub async fn ack_handler(
         }
     };
 
-    match state.storage.ack(&id, parsed.seqs, parsed.up_to_seq).await {
+    match state.relay.ack(&id, parsed.seqs, parsed.up_to_seq).await {
         Ok(acked) => Json(json!({ "acked": acked })).into_response(),
         Err(err) => map_storage_error(err),
     }
@@ -885,12 +760,12 @@ pub async fn reply_handler(
     if !check_server_token(&state, &headers, None) {
         return json_error(StatusCode::UNAUTHORIZED, "invalid token");
     }
-    if let Err(err) = state.storage.verify_channel(&id).await {
+    if let Err(err) = state.relay.verify_channel(&id).await {
         return map_storage_error(err);
     }
 
     let rid = reply.request_id.clone();
-    match state.resolve_reply(&id, rid.as_deref(), reply).await {
+    match state.relay.resolve_reply(&id, rid.as_deref(), reply).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(msg) => json_error(StatusCode::NOT_FOUND, msg),
     }

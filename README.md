@@ -1,5 +1,9 @@
 # hookway
 
+[![CI](https://github.com/ii2d/hookway/actions/workflows/ci.yml/badge.svg)](https://github.com/ii2d/hookway/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ii2d/hookway)](https://github.com/ii2d/hookway/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A minimalist, single-binary Rust webhook relay for private scripts that don't have public internet access.
 
 Any script in any language can open a temporary public path, survive **Cloudflare Tunnel**'s 100s timeout for >1 hour waits, queue incoming requests across disconnects in **memory** or **SQLite**, and optionally send synchronous HTTP responses back to callers.
