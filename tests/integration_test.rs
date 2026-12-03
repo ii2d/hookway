@@ -353,7 +353,7 @@ async fn cleanup_removes_expired_requests() {
 
     // Run cleanup with 0ms request TTL in the future
     let stats = state
-        .storage
+        .relay
         .cleanup_expired(now_ms() + 10_000, Some(1_000), None)
         .await
         .unwrap();

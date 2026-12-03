@@ -1,6 +1,7 @@
 pub mod config;
 pub mod handlers;
 pub mod models;
+pub mod relay;
 pub mod state;
 pub mod storage;
 
@@ -78,7 +79,7 @@ pub fn spawn_cleanup_task(state: Arc<AppState>) -> Result<tokio::task::JoinHandl
         loop {
             ticker.tick().await;
             match state
-                .storage
+                .relay
                 .cleanup_expired(now_ms(), request_ttl_ms, channel_ttl_ms)
                 .await
             {

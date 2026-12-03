@@ -16,11 +16,11 @@ use base64::Engine as _;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::broadcast;
 
 use crate::models::{
-    BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply, WebhookRequest,
+    BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply,
 };
+use crate::relay::{ChannelSubscription, IngestError, IngestOutcome};
 use crate::state::{AppState, random_id};
 use crate::storage::{StorageError, now_ms};
 
@@ -228,7 +228,7 @@ pub async fn root_handler(
     let id = random_id(12);
     let opts = build_channel_options(&state, &query);
 
-    if let Err(err) = state.storage.ensure_channel(&id, opts).await {
+    if let Err(err) = state.relay.ensure_channel(&id, opts).await {
         return map_storage_error(err);
     }
 
@@ -314,7 +314,7 @@ pub async fn channel_get_or_webhook(
 
     let opts = build_channel_options(&state, &query);
 
-    if let Err(err) = state.storage.ensure_channel(&id, opts).await {
+    if let Err(err) = state.relay.ensure_channel(&id, opts).await {
         return map_storage_error(err);
     }
 
