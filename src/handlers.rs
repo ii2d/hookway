@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, State};
@@ -11,16 +12,17 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine as _;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use crate::models::{BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply, WebhookRequest};
-use crate::state::{random_id, AppState};
-use crate::storage::{now_ms, StorageError};
+use crate::models::{
+    BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply, WebhookRequest,
+};
+use crate::state::{AppState, random_id};
+use crate::storage::{StorageError, now_ms};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct PollQuery {
@@ -72,21 +74,25 @@ fn map_storage_error(err: StorageError) -> Response {
     }
 }
 
-fn client_ip(headers: &HeaderMap, connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>) -> IpAddr {
-    if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-        if let Ok(ip) = cf.trim().parse::<IpAddr>() {
-            return ip;
-        }
+fn client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+) -> IpAddr {
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        && let Ok(ip) = cf.trim().parse::<IpAddr>()
+    {
+        return ip;
     }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                return ip;
-            }
-        }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next()
+        && let Ok(ip) = first.trim().parse::<IpAddr>()
+    {
+        return ip;
     }
     connect_info
-        .map(|ci| ci.0 .0.ip())
+        .map(|ci| ci.0.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
@@ -251,7 +257,11 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeWs {
         if !is_ws {
             return Ok(MaybeWs(None));
         }
-        Ok(MaybeWs(WebSocketUpgrade::from_request_parts(parts, state).await.ok()))
+        Ok(MaybeWs(
+            WebSocketUpgrade::from_request_parts(parts, state)
+                .await
+                .ok(),
+        ))
     }
 }
 
@@ -314,9 +324,8 @@ pub async fn channel_get_or_webhook(
         let state_clone = state.clone();
         let id_clone = id.clone();
         let after = query.after;
-        return ws_upgrade.on_upgrade(move |socket| {
-            handle_ws(socket, state_clone, id_clone, after, auto_ack)
-        });
+        return ws_upgrade
+            .on_upgrade(move |socket| handle_ws(socket, state_clone, id_clone, after, auto_ack));
     }
 
     if wants_sse(&headers, &query) {
@@ -611,7 +620,10 @@ pub async fn channel_delete_or_webhook(
     let has_token = extract_token(&headers, None).is_some();
     let has_listen_flag = uri
         .query()
-        .map(|q| q.split('&').any(|kv| kv == "listen=true" || kv == "listen=1"))
+        .map(|q| {
+            q.split('&')
+                .any(|kv| kv == "listen=true" || kv == "listen=1")
+        })
         .unwrap_or(false);
     if has_token || has_listen_flag {
         if !check_server_token(&state, &headers, None) {
@@ -640,6 +652,7 @@ pub async fn channel_delete_or_webhook(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn webhook_root(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -667,6 +680,7 @@ pub async fn webhook_root(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn webhook_subpath(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -792,7 +806,10 @@ async fn handle_incoming_webhook(
             }
             Err(_) => {
                 state.clear_reply(&request_id).await;
-                return json_error(StatusCode::GATEWAY_TIMEOUT, "timed out waiting for script reply");
+                return json_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timed out waiting for script reply",
+                );
             }
         }
     }
@@ -853,11 +870,7 @@ pub async fn ack_handler(
         }
     };
 
-    match state
-        .storage
-        .ack(&id, parsed.seqs, parsed.up_to_seq)
-        .await
-    {
+    match state.storage.ack(&id, parsed.seqs, parsed.up_to_seq).await {
         Ok(acked) => Json(json!({ "acked": acked })).into_response(),
         Err(err) => map_storage_error(err),
     }

@@ -2,17 +2,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BodyEncoding {
+    #[default]
     Utf8,
     Base64,
-}
-
-impl Default for BodyEncoding {
-    fn default() -> Self {
-        Self::Utf8
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

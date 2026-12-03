@@ -7,8 +7,8 @@ pub mod storage;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::{any, get, post};
 use axum::Router;
+use axum::routing::{any, get, post};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::state::AppState;
 use crate::storage::memory::MemoryStorage;
 use crate::storage::sqlite::SqliteStorage;
-use crate::storage::{now_ms, Storage};
+use crate::storage::{Storage, now_ms};
 
 pub fn build_storage(config: &Config) -> Result<Arc<dyn Storage>, String> {
     let spec = config.storage.trim();

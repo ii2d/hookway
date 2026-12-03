@@ -3,10 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 
-use crate::models::{
-    ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookRequest,
-};
-use crate::storage::{now_ms, Storage, StorageError};
+use crate::models::{ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookRequest};
+use crate::storage::{Storage, StorageError, now_ms};
 
 struct ChannelEntry {
     last_seen_at: u64,
@@ -46,11 +44,11 @@ impl Storage for MemoryStorage {
         let mut guard = self.channels.write().await;
 
         if let Some(entry) = guard.get_mut(id) {
-            if let Some(exp) = entry.expires_at {
-                if exp <= now {
-                    guard.remove(id);
-                    return Err(StorageError::ChannelExpired);
-                }
+            if let Some(exp) = entry.expires_at
+                && exp <= now
+            {
+                guard.remove(id);
+                return Err(StorageError::ChannelExpired);
             }
             entry.last_seen_at = now;
             return Ok(ChannelInfo {
@@ -87,11 +85,11 @@ impl Storage for MemoryStorage {
         let mut guard = self.channels.write().await;
         let entry = guard.get_mut(id).ok_or(StorageError::NotFound)?;
 
-        if let Some(exp) = entry.expires_at {
-            if exp <= now {
-                guard.remove(id);
-                return Err(StorageError::ChannelExpired);
-            }
+        if let Some(exp) = entry.expires_at
+            && exp <= now
+        {
+            guard.remove(id);
+            return Err(StorageError::ChannelExpired);
         }
         entry.last_seen_at = now;
         Ok(ChannelInfo {
@@ -119,16 +117,16 @@ impl Storage for MemoryStorage {
         let mut guard = self.channels.write().await;
         let entry = guard.get_mut(channel_id).ok_or(StorageError::NotFound)?;
 
-        if let Some(exp) = entry.expires_at {
-            if exp <= now {
-                guard.remove(channel_id);
-                return Err(StorageError::ChannelExpired);
-            }
+        if let Some(exp) = entry.expires_at
+            && exp <= now
+        {
+            guard.remove(channel_id);
+            return Err(StorageError::ChannelExpired);
         }
-        if let Some(max_req) = entry.max_requests {
-            if entry.total_received >= max_req {
-                return Err(StorageError::MaxRequestsReached);
-            }
+        if let Some(max_req) = entry.max_requests
+            && entry.total_received >= max_req
+        {
+            return Err(StorageError::MaxRequestsReached);
         }
         if entry.queue.len() >= max_queue {
             return Err(StorageError::QueueFull);

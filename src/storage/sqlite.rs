@@ -3,12 +3,12 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::models::{
     BodyEncoding, ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookRequest,
 };
-use crate::storage::{now_ms, Storage, StorageError};
+use crate::storage::{Storage, StorageError, now_ms};
 
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
@@ -16,11 +16,11 @@ pub struct SqliteStorage {
 
 impl SqliteStorage {
     pub fn open(path: &str) -> Result<Self, StorageError> {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| StorageError::Backend(format!("mkdir {}: {}", parent.display(), e)))?;
-            }
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StorageError::Backend(format!("mkdir {}: {}", parent.display(), e)))?;
         }
 
         let conn = Connection::open(path)
@@ -82,7 +82,10 @@ impl Storage for SqliteStorage {
         opts: ChannelOptions,
     ) -> Result<ChannelInfo, StorageError> {
         let now = now_ms() as i64;
-        let conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
 
         let existing: Option<(Option<i64>, Option<i64>, i64)> = conn
             .query_row(
@@ -94,12 +97,12 @@ impl Storage for SqliteStorage {
             .map_err(map_db_err)?;
 
         if let Some((expires_at, max_requests, total_received)) = existing {
-            if let Some(exp) = expires_at {
-                if exp <= now {
-                    conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
-                        .map_err(map_db_err)?;
-                    return Err(StorageError::ChannelExpired);
-                }
+            if let Some(exp) = expires_at
+                && exp <= now
+            {
+                conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+                    .map_err(map_db_err)?;
+                return Err(StorageError::ChannelExpired);
             }
             conn.execute(
                 "UPDATE channels SET last_seen_at = ?1 WHERE id = ?2",
@@ -137,7 +140,10 @@ impl Storage for SqliteStorage {
 
     async fn verify_channel(&self, id: &str) -> Result<ChannelInfo, StorageError> {
         let now = now_ms() as i64;
-        let conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
 
         let existing: Option<(Option<i64>, Option<i64>, i64)> = conn
             .query_row(
@@ -148,15 +154,14 @@ impl Storage for SqliteStorage {
             .optional()
             .map_err(map_db_err)?;
 
-        let (expires_at, max_requests, total_received) =
-            existing.ok_or(StorageError::NotFound)?;
+        let (expires_at, max_requests, total_received) = existing.ok_or(StorageError::NotFound)?;
 
-        if let Some(exp) = expires_at {
-            if exp <= now {
-                conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
-                    .map_err(map_db_err)?;
-                return Err(StorageError::ChannelExpired);
-            }
+        if let Some(exp) = expires_at
+            && exp <= now
+        {
+            conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+                .map_err(map_db_err)?;
+            return Err(StorageError::ChannelExpired);
         }
 
         conn.execute(
@@ -175,7 +180,10 @@ impl Storage for SqliteStorage {
     }
 
     async fn delete_channel(&self, id: &str) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let deleted = conn
             .execute("DELETE FROM channels WHERE id = ?1", params![id])
             .map_err(map_db_err)?;
@@ -192,7 +200,10 @@ impl Storage for SqliteStorage {
         max_queue: usize,
     ) -> Result<WebhookRequest, StorageError> {
         let now = now_ms() as i64;
-        let mut conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let tx = conn.transaction().map_err(map_db_err)?;
 
         let row: Option<(Option<i64>, Option<i64>, i64, i64)> = tx
@@ -207,18 +218,18 @@ impl Storage for SqliteStorage {
         let (expires_at, max_requests, total_received, next_seq) =
             row.ok_or(StorageError::NotFound)?;
 
-        if let Some(exp) = expires_at {
-            if exp <= now {
-                tx.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
-                    .map_err(map_db_err)?;
-                tx.commit().map_err(map_db_err)?;
-                return Err(StorageError::ChannelExpired);
-            }
+        if let Some(exp) = expires_at
+            && exp <= now
+        {
+            tx.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
+                .map_err(map_db_err)?;
+            tx.commit().map_err(map_db_err)?;
+            return Err(StorageError::ChannelExpired);
         }
-        if let Some(max_req) = max_requests {
-            if total_received >= max_req {
-                return Err(StorageError::MaxRequestsReached);
-            }
+        if let Some(max_req) = max_requests
+            && total_received >= max_req
+        {
+            return Err(StorageError::MaxRequestsReached);
         }
 
         let queue_len: i64 = tx
@@ -232,8 +243,8 @@ impl Storage for SqliteStorage {
             return Err(StorageError::QueueFull);
         }
 
-        let headers_json =
-            serde_json::to_string(&req.headers).map_err(|e| StorageError::Backend(e.to_string()))?;
+        let headers_json = serde_json::to_string(&req.headers)
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let encoding_str = match req.body_encoding {
             BodyEncoding::Utf8 => "utf8",
             BodyEncoding::Base64 => "base64",
@@ -288,7 +299,10 @@ impl Storage for SqliteStorage {
         limit: usize,
         auto_ack: bool,
     ) -> Result<Vec<WebhookRequest>, StorageError> {
-        let mut conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let tx = conn.transaction().map_err(map_db_err)?;
         let min_seq = after_seq.unwrap_or(0) as i64;
 
@@ -385,7 +399,10 @@ impl Storage for SqliteStorage {
         seqs: Option<Vec<u64>>,
         up_to_seq: Option<u64>,
     ) -> Result<u64, StorageError> {
-        let mut conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let tx = conn.transaction().map_err(map_db_err)?;
 
         let exists: Option<i64> = tx
@@ -406,7 +423,9 @@ impl Storage for SqliteStorage {
                 .prepare("DELETE FROM requests WHERE channel_id = ?1 AND seq = ?2")
                 .map_err(map_db_err)?;
             for seq in list {
-                total += stmt.execute(params![channel_id, seq as i64]).map_err(map_db_err)?;
+                total += stmt
+                    .execute(params![channel_id, seq as i64])
+                    .map_err(map_db_err)?;
             }
             total
         } else if let Some(max_seq) = up_to_seq {
@@ -434,14 +453,20 @@ impl Storage for SqliteStorage {
         channel_ttl_ms: Option<u64>,
     ) -> Result<CleanupStats, StorageError> {
         let now = now_ms as i64;
-        let mut conn = self.conn.lock().map_err(|e| StorageError::Backend(e.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
         let tx = conn.transaction().map_err(map_db_err)?;
         let mut stats = CleanupStats::default();
 
         if let Some(req_ttl) = request_ttl_ms {
             let cutoff = now.saturating_sub(req_ttl as i64);
             let n = tx
-                .execute("DELETE FROM requests WHERE received_at <= ?1", params![cutoff])
+                .execute(
+                    "DELETE FROM requests WHERE received_at <= ?1",
+                    params![cutoff],
+                )
                 .map_err(map_db_err)?;
             stats.removed_requests += n;
         }

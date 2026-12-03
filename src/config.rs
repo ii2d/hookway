@@ -72,8 +72,12 @@ impl Config {
     }
 
     pub fn cleanup_interval_duration(&self) -> Result<Duration, String> {
-        humantime::parse_duration(&self.cleanup_interval)
-            .map_err(|e| format!("invalid CLEANUP_INTERVAL '{}': {}", self.cleanup_interval, e))
+        humantime::parse_duration(&self.cleanup_interval).map_err(|e| {
+            format!(
+                "invalid CLEANUP_INTERVAL '{}': {}",
+                self.cleanup_interval, e
+            )
+        })
     }
 }
 
@@ -84,9 +88,5 @@ pub fn parse_optional_duration(raw: &str) -> Result<Option<Duration>, String> {
     }
     let d = humantime::parse_duration(&trimmed)
         .map_err(|e| format!("invalid duration '{}': {}", raw, e))?;
-    if d.is_zero() {
-        Ok(None)
-    } else {
-        Ok(Some(d))
-    }
+    if d.is_zero() { Ok(None) } else { Ok(Some(d)) }
 }

@@ -6,9 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::models::{
-    ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookRequest,
-};
+use crate::models::{ChannelInfo, ChannelOptions, CleanupStats, NewWebhookRequest, WebhookRequest};
 
 #[derive(Debug, Error)]
 pub enum StorageError {

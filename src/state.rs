@@ -3,9 +3,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::distributions::Alphanumeric;
 use rand::Rng;
-use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use rand::distributions::Alphanumeric;
+use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 
 use crate::config::Config;
 use crate::models::{WebhookReply, WebhookRequest};
@@ -106,7 +106,11 @@ impl AppState {
         guard.remove(channel_id);
     }
 
-    pub async fn register_reply(&self, channel_id: &str, request_id: &str) -> oneshot::Receiver<WebhookReply> {
+    pub async fn register_reply(
+        &self,
+        channel_id: &str,
+        request_id: &str,
+    ) -> oneshot::Receiver<WebhookReply> {
         let (tx, rx) = oneshot::channel();
         let mut guard = self.pending_replies.lock().await;
         guard.insert(

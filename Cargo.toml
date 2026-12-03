@@ -5,6 +5,18 @@ edition = "2024"
 description = "Minimalist public webhook relay for private scripts with Cloudflare-safe long-polling, SSE, WebSocket, and configurable memory/SQLite storage"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/ii2d/hookway"
+homepage = "https://github.com/ii2d/hookway"
+keywords = ["webhook", "relay", "long-polling", "sse", "tunnel"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 async-trait = "0.1"

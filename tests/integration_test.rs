@@ -156,7 +156,13 @@ async fn sqlite_manual_ack_and_get_webhook() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.json::<Value>().await.unwrap()["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Ack it
     let res = client
@@ -212,7 +218,12 @@ async fn root_sse_auto_creates_and_allows_reconnect() {
     let ready: Value = serde_json::from_str(data_line).unwrap();
     let id = ready["id"].as_str().unwrap().to_string();
     assert!(ready.get("token").is_none());
-    assert!(ready["url"].as_str().unwrap().ends_with(&format!("/{}", id)));
+    assert!(
+        ready["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{}", id))
+    );
 
     // Send webhook to /{id}
     let post_res = client
@@ -308,7 +319,12 @@ async fn sync_reply_roundtrip() {
     let caller_resp = caller_handle.await.unwrap();
     assert_eq!(caller_resp.status(), StatusCode::CREATED);
     assert_eq!(
-        caller_resp.headers().get("x-custom").unwrap().to_str().unwrap(),
+        caller_resp
+            .headers()
+            .get("x-custom")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "from-script"
     );
     assert_eq!(caller_resp.text().await.unwrap(), "pong");

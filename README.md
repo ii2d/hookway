@@ -19,6 +19,38 @@ Any script in any language can open a temporary public path, survive **Cloudflar
   - `--storage memory` (default) or `--storage sqlite:///data/hookway.db`
   - Channels have no TTL expiry by default; old request data is auto-cleaned via `REQUEST_TTL` (default `24h`) and `CLEANUP_INTERVAL` (default `60s`)
 
+## Installation
+
+### Docker (Recommended for self-hosting)
+
+```bash
+# In-memory
+docker run --rm -p 8080:8080 ghcr.io/ii2d/hookway
+
+# SQLite-backed (persists across restarts)
+docker run -d --name hookway -p 8080:8080 \
+  -v hookway-data:/data \
+  ghcr.io/ii2d/hookway --storage sqlite:///data/hookway.db
+```
+
+### Prebuilt Binary (Linux / macOS)
+
+```bash
+curl -fsSL https://github.com/ii2d/hookway/releases/latest/download/install.sh | sh
+```
+
+Or download an archive directly from [GitHub Releases](https://github.com/ii2d/hookway/releases).
+
+### Cargo
+
+```bash
+# Prebuilt binary via cargo-binstall
+cargo binstall hookway
+
+# Or compile from source
+cargo install --git https://github.com/ii2d/hookway
+```
+
 ## Quick Start
 
 Start the server with `--token` (or `TOKEN` env var) so only your scripts can create and listen on tunnels:
