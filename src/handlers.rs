@@ -35,6 +35,7 @@ pub struct PollQuery {
     pub max_requests: Option<u64>,
     pub ttl: Option<u64>,
     pub token: Option<String>,
+    pub sync: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -260,13 +261,10 @@ pub async fn root_handler(
         .into_response();
     }
 
-    let ip = client_ip(&headers, connect_info.as_ref());
-    if !state.rate_limiter.check(ip).await {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-    }
-
-    if !check_server_token(&state, &headers, query.token.as_deref()) {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid token");
+    if let Err(resp) =
+        authorize_listener(&state, &headers, query.token.as_deref(), connect_info.as_ref()).await
+    {
+        return resp;
     }
 
     let id = random_id(12);
@@ -312,27 +310,18 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeWs {
 pub async fn channel_get_or_webhook(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Path(id): Path<String>,
+    ValidChannelId(id): ValidChannelId,
     headers: HeaderMap,
     uri: Uri,
     Query(query): Query<PollQuery>,
     MaybeWs(ws): MaybeWs,
 ) -> Response {
-    if !is_valid_channel_id(&id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid channel id");
-    }
-
     let has_token = extract_token(&headers, query.token.as_deref()).is_some();
     let is_listener =
         has_token || ws.is_some() || wants_sse(&headers, &query) || query.listen == Some(true);
 
     if !is_listener {
         // Plain GET without token, SSE, WS, or ?listen=true -> treat as incoming public webhook (e.g. OAuth callback)
-        let wh_query = WebhookQuery {
-            sync: uri
-                .query()
-                .map(|q| q.split('&').any(|kv| kv == "sync=true" || kv == "sync=1")),
-        };
         return handle_incoming_webhook(
             state,
             connect_info,
@@ -341,19 +330,16 @@ pub async fn channel_get_or_webhook(
             "/".to_string(),
             uri.query().map(|s| s.to_string()),
             headers,
-            wh_query,
+            WebhookQuery { sync: query.sync },
             Bytes::new(),
         )
         .await;
     }
 
-    if !check_server_token(&state, &headers, query.token.as_deref()) {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid token");
-    }
-
-    let ip = client_ip(&headers, connect_info.as_ref());
-    if !state.rate_limiter.check(ip).await {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    if let Err(resp) =
+        authorize_listener(&state, &headers, query.token.as_deref(), connect_info.as_ref()).await
+    {
+        return resp;
     }
 
     let opts = build_channel_options(&state, &query);
@@ -516,27 +502,24 @@ async fn handle_ws(
 pub async fn channel_delete_or_webhook(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Path(id): Path<String>,
+    ValidChannelId(id): ValidChannelId,
     headers: HeaderMap,
     uri: Uri,
-    Query(wh_query): Query<WebhookQuery>,
+    Query(del_query): Query<DeleteQuery>,
     body: Bytes,
 ) -> Response {
-    if !is_valid_channel_id(&id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid channel id");
-    }
-
-    let has_token = extract_token(&headers, None).is_some();
-    let has_listen_flag = uri
-        .query()
-        .map(|q| {
-            q.split('&')
-                .any(|kv| kv == "listen=true" || kv == "listen=1")
-        })
-        .unwrap_or(false);
+    let has_token = extract_token(&headers, del_query.token.as_deref()).is_some();
+    let has_listen_flag = del_query.listen == Some(true);
     if has_token || has_listen_flag {
-        if !check_server_token(&state, &headers, None) {
-            return json_error(StatusCode::UNAUTHORIZED, "invalid token");
+        if let Err(resp) = authorize_listener(
+            &state,
+            &headers,
+            del_query.token.as_deref(),
+            connect_info.as_ref(),
+        )
+        .await
+        {
+            return resp;
         }
         return match state.relay.delete_channel(&id).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -552,7 +535,9 @@ pub async fn channel_delete_or_webhook(
         "/".to_string(),
         uri.query().map(|s| s.to_string()),
         headers,
-        wh_query,
+        WebhookQuery {
+            sync: del_query.sync,
+        },
         body,
     )
     .await
@@ -562,16 +547,13 @@ pub async fn channel_delete_or_webhook(
 pub async fn webhook_root(
     State(state): State<Arc<AppState>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Path(id): Path<String>,
+    ValidChannelId(id): ValidChannelId,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     Query(wh_query): Query<WebhookQuery>,
     body: Bytes,
 ) -> Response {
-    if !is_valid_channel_id(&id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid channel id");
-    }
     handle_incoming_webhook(
         state,
         connect_info,
@@ -597,8 +579,8 @@ pub async fn webhook_subpath(
     Query(wh_query): Query<WebhookQuery>,
     body: Bytes,
 ) -> Response {
-    if !is_valid_channel_id(&id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid channel id");
+    if let Err(resp) = validate_channel_id(&id) {
+        return resp;
     }
     let path = format!("/{}", subpath);
     handle_incoming_webhook(
@@ -728,12 +710,13 @@ fn build_sync_reply_response(reply: WebhookReply) -> Response {
 
 pub async fn ack_handler(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ValidChannelId(id): ValidChannelId,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_server_token(&state, &headers, None) {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid token");
+    if let Err(resp) = authorize_listener(&state, &headers, None, connect_info.as_ref()).await {
+        return resp;
     }
 
     let parsed: AckBody = if body.is_empty() {
@@ -753,12 +736,13 @@ pub async fn ack_handler(
 
 pub async fn reply_handler(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ValidChannelId(id): ValidChannelId,
     headers: HeaderMap,
     Json(reply): Json<WebhookReply>,
 ) -> Response {
-    if !check_server_token(&state, &headers, None) {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid token");
+    if let Err(resp) = authorize_listener(&state, &headers, None, connect_info.as_ref()).await {
+        return resp;
     }
     if let Err(err) = state.relay.verify_channel(&id).await {
         return map_storage_error(err);
@@ -768,5 +752,53 @@ pub async fn reply_handler(
     match state.relay.resolve_reply(&id, rid.as_deref(), reply).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(msg) => json_error(StatusCode::NOT_FOUND, msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_id_validation_rejects_reserved_and_invalid_chars() {
+        assert!(is_valid_channel_id("abc_123-XYZ"));
+        assert!(!is_valid_channel_id(""));
+        assert!(!is_valid_channel_id("health"));
+        assert!(!is_valid_channel_id("bad/id"));
+        assert!(!is_valid_channel_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn extract_token_prefers_header_then_bearer_then_query() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer bear-1"));
+        assert_eq!(
+            extract_token(&headers, Some("q-1")).as_deref(),
+            Some("bear-1")
+        );
+
+        headers.insert("x-token", HeaderValue::from_static("hdr-1"));
+        assert_eq!(
+            extract_token(&headers, Some("q-1")).as_deref(),
+            Some("hdr-1")
+        );
+
+        let empty = HeaderMap::new();
+        assert_eq!(extract_token(&empty, Some("q-1")).as_deref(), Some("q-1"));
+    }
+
+    #[test]
+    fn client_ip_prefers_cf_then_xff_then_fallback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 5.6.7.8"));
+        assert_eq!(client_ip(&headers, None), "1.2.3.4".parse::<IpAddr>().unwrap());
+
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("9.9.9.9"));
+        assert_eq!(client_ip(&headers, None), "9.9.9.9".parse::<IpAddr>().unwrap());
+
+        assert_eq!(
+            client_ip(&HeaderMap::new(), None),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
     }
 }
