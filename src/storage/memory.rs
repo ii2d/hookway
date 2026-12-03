@@ -15,6 +15,25 @@ struct ChannelEntry {
     queue: VecDeque<WebhookRequest>,
 }
 
+fn get_active_channel_mut<'a>(
+    channels: &'a mut HashMap<String, ChannelEntry>,
+    channel_id: &str,
+    now: u64,
+) -> Result<&'a mut ChannelEntry, StorageError> {
+    let is_expired = channels
+        .get(channel_id)
+        .ok_or(StorageError::NotFound)?
+        .expires_at
+        .is_some_and(|exp| exp <= now);
+    if is_expired {
+        channels.remove(channel_id);
+        return Err(StorageError::ChannelExpired);
+    }
+    Ok(channels
+        .get_mut(channel_id)
+        .expect("channel presence already verified"))
+}
+
 pub struct MemoryStorage {
     channels: RwLock<HashMap<String, ChannelEntry>>,
 }
@@ -163,13 +182,7 @@ impl Storage for MemoryStorage {
     ) -> Result<Vec<WebhookRequest>, StorageError> {
         let now = now_ms();
         let mut guard = self.channels.write().await;
-        let entry = guard.get_mut(channel_id).ok_or(StorageError::NotFound)?;
-        if let Some(exp) = entry.expires_at
-            && exp <= now
-        {
-            guard.remove(channel_id);
-            return Err(StorageError::ChannelExpired);
-        }
+        let entry = get_active_channel_mut(&mut guard, channel_id, now)?;
         let min_seq = after_seq.unwrap_or(0);
 
         let mut results = Vec::new();
@@ -200,13 +213,7 @@ impl Storage for MemoryStorage {
     ) -> Result<u64, StorageError> {
         let now = now_ms();
         let mut guard = self.channels.write().await;
-        let entry = guard.get_mut(channel_id).ok_or(StorageError::NotFound)?;
-        if let Some(exp) = entry.expires_at
-            && exp <= now
-        {
-            guard.remove(channel_id);
-            return Err(StorageError::ChannelExpired);
-        }
+        let entry = get_active_channel_mut(&mut guard, channel_id, now)?;
         let before = entry.queue.len();
 
         if let Some(list) = seqs {

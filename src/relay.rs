@@ -354,12 +354,7 @@ impl ChannelSubscription {
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let missed = self
                         .storage
-                        .fetch_pending(
-                            &self.channel_id,
-                            Some(self.last_seq),
-                            100,
-                            self.auto_ack,
-                        )
+                        .fetch_pending(&self.channel_id, Some(self.last_seq), 100, self.auto_ack)
                         .await
                         .unwrap_or_default();
                     self.pending.extend(missed);

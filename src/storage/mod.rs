@@ -149,22 +149,14 @@ mod tests {
 
         // QueueFull when max_queue=2
         assert!(matches!(
-            storage
-                .push_request("ch1", sample_req("r3", now), 2)
-                .await,
+            storage.push_request("ch1", sample_req("r3", now), 2).await,
             Err(StorageError::QueueFull)
         ));
 
         // Fetch without auto_ack, then manual ack
-        let pending = storage
-            .fetch_pending("ch1", None, 10, false)
-            .await
-            .unwrap();
+        let pending = storage.fetch_pending("ch1", None, 10, false).await.unwrap();
         assert_eq!(pending.len(), 2);
-        assert_eq!(
-            storage.ack("ch1", Some(vec![1]), None).await.unwrap(),
-            1
-        );
+        assert_eq!(storage.ack("ch1", Some(vec![1]), None).await.unwrap(), 1);
         let pending = storage
             .fetch_pending("ch1", Some(1), 10, true)
             .await
@@ -178,9 +170,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            storage
-                .push_request("ch1", sample_req("r4", now), 2)
-                .await,
+            storage.push_request("ch1", sample_req("r4", now), 2).await,
             Err(StorageError::MaxRequestsReached)
         ));
 

@@ -90,11 +90,12 @@ fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Backend(err.to_string())
 }
 
-fn check_channel_active(
-    tx: &rusqlite::Transaction<'_>,
+fn begin_active_channel_tx<'a>(
+    conn: &'a mut rusqlite::Connection,
     channel_id: &str,
     now: i64,
-) -> Result<(), StorageError> {
+) -> Result<rusqlite::Transaction<'a>, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
     let expires_at: Option<Option<i64>> = tx
         .query_row(
             "SELECT expires_at FROM channels WHERE id = ?1",
@@ -113,10 +114,52 @@ fn check_channel_active(
     {
         tx.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
             .map_err(map_db_err)?;
+        tx.commit().map_err(map_db_err)?;
         return Err(StorageError::ChannelExpired);
     }
 
-    Ok(())
+    Ok(tx)
+}
+
+fn touch_existing_channel(
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: i64,
+) -> Result<Option<ChannelInfo>, StorageError> {
+    let existing: Option<(Option<i64>, Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT expires_at, max_requests, total_received FROM channels WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    let Some((expires_at, max_requests, total_received)) = existing else {
+        return Ok(None);
+    };
+
+    if let Some(exp) = expires_at
+        && exp <= now
+    {
+        conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
+            .map_err(map_db_err)?;
+        return Err(StorageError::ChannelExpired);
+    }
+
+    conn.execute(
+        "UPDATE channels SET last_seen_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )
+    .map_err(map_db_err)?;
+
+    Ok(Some(ChannelInfo {
+        id: id.to_string(),
+        created: false,
+        total_received: total_received as u64,
+        max_requests: max_requests.map(|v| v as u64),
+        expires_at: expires_at.map(|v| v as u64),
+    }))
 }
 
 #[async_trait]
@@ -129,36 +172,8 @@ impl Storage for SqliteStorage {
         let id = id.to_string();
         let now = now_ms() as i64;
         self.with_conn(move |conn| {
-            let existing: Option<(Option<i64>, Option<i64>, i64)> = conn
-                .query_row(
-                    "SELECT expires_at, max_requests, total_received FROM channels WHERE id = ?1",
-                    params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(map_db_err)?;
-
-            if let Some((expires_at, max_requests, total_received)) = existing {
-                if let Some(exp) = expires_at
-                    && exp <= now
-                {
-                    conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
-                        .map_err(map_db_err)?;
-                    return Err(StorageError::ChannelExpired);
-                }
-                conn.execute(
-                    "UPDATE channels SET last_seen_at = ?1 WHERE id = ?2",
-                    params![now, id],
-                )
-                .map_err(map_db_err)?;
-
-                return Ok(ChannelInfo {
-                    id,
-                    created: false,
-                    total_received: total_received as u64,
-                    max_requests: max_requests.map(|v| v as u64),
-                    expires_at: expires_at.map(|v| v as u64),
-                });
+            if let Some(info) = touch_existing_channel(conn, &id, now)? {
+                return Ok(info);
             }
 
             let expires_at = opts.ttl_ms.map(|ttl| now.saturating_add(ttl as i64));
@@ -186,39 +201,7 @@ impl Storage for SqliteStorage {
         let id = id.to_string();
         let now = now_ms() as i64;
         self.with_conn(move |conn| {
-            let existing: Option<(Option<i64>, Option<i64>, i64)> = conn
-                .query_row(
-                    "SELECT expires_at, max_requests, total_received FROM channels WHERE id = ?1",
-                    params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(map_db_err)?;
-
-            let (expires_at, max_requests, total_received) =
-                existing.ok_or(StorageError::NotFound)?;
-
-            if let Some(exp) = expires_at
-                && exp <= now
-            {
-                conn.execute("DELETE FROM channels WHERE id = ?1", params![id])
-                    .map_err(map_db_err)?;
-                return Err(StorageError::ChannelExpired);
-            }
-
-            conn.execute(
-                "UPDATE channels SET last_seen_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )
-            .map_err(map_db_err)?;
-
-            Ok(ChannelInfo {
-                id,
-                created: false,
-                total_received: total_received as u64,
-                max_requests: max_requests.map(|v| v as u64),
-                expires_at: expires_at.map(|v| v as u64),
-            })
+            touch_existing_channel(conn, &id, now)?.ok_or(StorageError::NotFound)
         })
         .await
     }
@@ -346,15 +329,7 @@ impl Storage for SqliteStorage {
         let channel_id = channel_id.to_string();
         let now = now_ms() as i64;
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(map_db_err)?;
-            match check_channel_active(&tx, &channel_id, now) {
-                Ok(()) => {}
-                Err(StorageError::ChannelExpired) => {
-                    tx.commit().map_err(map_db_err)?;
-                    return Err(StorageError::ChannelExpired);
-                }
-                Err(e) => return Err(e),
-            }
+            let tx = begin_active_channel_tx(conn, &channel_id, now)?;
 
             let min_seq = after_seq.unwrap_or(0) as i64;
 
@@ -456,15 +431,7 @@ impl Storage for SqliteStorage {
         let channel_id = channel_id.to_string();
         let now = now_ms() as i64;
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(map_db_err)?;
-            match check_channel_active(&tx, &channel_id, now) {
-                Ok(()) => {}
-                Err(StorageError::ChannelExpired) => {
-                    tx.commit().map_err(map_db_err)?;
-                    return Err(StorageError::ChannelExpired);
-                }
-                Err(e) => return Err(e),
-            }
+            let tx = begin_active_channel_tx(conn, &channel_id, now)?;
 
             let removed = if let Some(list) = seqs {
                 let mut total = 0usize;
@@ -511,25 +478,17 @@ impl Storage for SqliteStorage {
             let idle_cutoff = channel_ttl_ms.map(|ch_ttl| now.saturating_sub(ch_ttl as i64));
 
             // Count requests in channels that are about to be deleted so CleanupStats matches MemoryStorage.
-            let cascaded_requests: i64 = if let Some(cutoff) = idle_cutoff {
-                tx.query_row(
+            let cascaded_requests: i64 = tx
+                .query_row(
                     "SELECT COUNT(*) FROM requests WHERE channel_id IN (
-                        SELECT id FROM channels WHERE (expires_at IS NOT NULL AND expires_at <= ?1) OR last_seen_at <= ?2
+                        SELECT id FROM channels
+                        WHERE (expires_at IS NOT NULL AND expires_at <= ?1)
+                           OR (?2 IS NOT NULL AND last_seen_at <= ?2)
                     )",
-                    params![now, cutoff],
+                    params![now, idle_cutoff],
                     |r| r.get(0),
                 )
-                .map_err(map_db_err)?
-            } else {
-                tx.query_row(
-                    "SELECT COUNT(*) FROM requests WHERE channel_id IN (
-                        SELECT id FROM channels WHERE expires_at IS NOT NULL AND expires_at <= ?1
-                    )",
-                    params![now],
-                    |r| r.get(0),
-                )
-                .map_err(map_db_err)?
-            };
+                .map_err(map_db_err)?;
             stats.removed_requests += cascaded_requests as usize;
 
             let n_ttl = tx

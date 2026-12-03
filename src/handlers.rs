@@ -17,9 +17,7 @@ use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::models::{
-    BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply,
-};
+use crate::models::{BodyEncoding, ChannelOptions, NewWebhookRequest, WebhookReply};
 use crate::relay::{ChannelSubscription, IngestError, IngestOutcome};
 use crate::state::{AppState, random_id};
 use crate::storage::{StorageError, now_ms};
@@ -261,8 +259,13 @@ pub async fn root_handler(
         .into_response();
     }
 
-    if let Err(resp) =
-        authorize_listener(&state, &headers, query.token.as_deref(), connect_info.as_ref()).await
+    if let Err(resp) = authorize_listener(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        connect_info.as_ref(),
+    )
+    .await
     {
         return resp;
     }
@@ -336,8 +339,13 @@ pub async fn channel_get_or_webhook(
         .await;
     }
 
-    if let Err(resp) =
-        authorize_listener(&state, &headers, query.token.as_deref(), connect_info.as_ref()).await
+    if let Err(resp) = authorize_listener(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        connect_info.as_ref(),
+    )
+    .await
     {
         return resp;
     }
@@ -396,7 +404,10 @@ async fn build_sse_response(
     after_seq: Option<u64>,
     auto_ack: bool,
 ) -> Response {
-    let subscription = state.relay.subscribe(&channel_id, after_seq, auto_ack).await;
+    let subscription = state
+        .relay
+        .subscribe(&channel_id, after_seq, auto_ack)
+        .await;
     let heartbeat = Duration::from_secs(state.config.heartbeat_secs.max(5));
 
     let stream = async_stream_sse(ready_payload, subscription);
@@ -444,7 +455,10 @@ async fn handle_ws(
     after_seq: Option<u64>,
     auto_ack: bool,
 ) {
-    let mut subscription = state.relay.subscribe(&channel_id, after_seq, auto_ack).await;
+    let mut subscription = state
+        .relay
+        .subscribe(&channel_id, after_seq, auto_ack)
+        .await;
 
     let ready_msg = json!({ "type": "ready", "id": channel_id }).to_string();
     if socket.send(Message::Text(ready_msg.into())).await.is_err() {
@@ -790,11 +804,20 @@ mod tests {
     #[test]
     fn client_ip_prefers_cf_then_xff_then_fallback() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 5.6.7.8"));
-        assert_eq!(client_ip(&headers, None), "1.2.3.4".parse::<IpAddr>().unwrap());
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 5.6.7.8"),
+        );
+        assert_eq!(
+            client_ip(&headers, None),
+            "1.2.3.4".parse::<IpAddr>().unwrap()
+        );
 
         headers.insert("cf-connecting-ip", HeaderValue::from_static("9.9.9.9"));
-        assert_eq!(client_ip(&headers, None), "9.9.9.9".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            client_ip(&headers, None),
+            "9.9.9.9".parse::<IpAddr>().unwrap()
+        );
 
         assert_eq!(
             client_ip(&HeaderMap::new(), None),

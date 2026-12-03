@@ -11,6 +11,16 @@ use crate::config::{Config, RuntimeConfig};
 use crate::relay::Relay;
 use crate::storage::Storage;
 
+fn prune_expired(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while let Some(&front) = queue.front() {
+        if now.duration_since(front) > window {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 pub struct RateLimiter {
     limit_per_minute: u32,
     hits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
@@ -37,25 +47,13 @@ impl RateLimiter {
 
         if guard.len() >= 1024 {
             guard.retain(|_, q| {
-                while let Some(&front) = q.front() {
-                    if now.duration_since(front) > window {
-                        q.pop_front();
-                    } else {
-                        break;
-                    }
-                }
+                prune_expired(q, now, window);
                 !q.is_empty()
             });
         }
 
         let queue = guard.entry(ip).or_default();
-        while let Some(&front) = queue.front() {
-            if now.duration_since(front) > window {
-                queue.pop_front();
-            } else {
-                break;
-            }
-        }
+        prune_expired(queue, now, window);
         if queue.len() >= self.limit_per_minute as usize {
             if queue.is_empty() {
                 guard.remove(&ip);
