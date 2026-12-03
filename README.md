@@ -29,12 +29,12 @@ Any script in any language can open a temporary public path, survive **Cloudflar
 
 ```bash
 # In-memory
-docker run --rm -p 8080:8080 ghcr.io/ii2d/hookway
+docker run --rm -p 8080:8080 ghcr.io/ii2d/hookway --token my-secret
 
 # SQLite-backed (persists across restarts)
 docker run -d --name hookway -p 8080:8080 \
   -v hookway-data:/data \
-  ghcr.io/ii2d/hookway --storage sqlite:///data/hookway.db
+  ghcr.io/ii2d/hookway --storage sqlite:///data/hookway.db --token my-secret
 ```
 
 ### Prebuilt Binary (Linux / macOS)
