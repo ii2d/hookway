@@ -1,6 +1,6 @@
 [package]
 name = "hookway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Minimalist public webhook relay for private scripts with Cloudflare-safe long-polling, SSE, WebSocket, and configurable memory/SQLite storage"
 license = "MIT"

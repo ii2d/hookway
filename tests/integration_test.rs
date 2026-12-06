@@ -493,3 +493,150 @@ async fn server_token_gating_and_tokenless_mode() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn sse_limit_ends_stream_after_n_webhooks() {
+    let (base, _) = spawn_server("memory").await;
+    let client = reqwest::Client::new();
+
+    // Ephemeral SSE channel with limit=1
+    let resp = client
+        .get(format!("{}/?stream=sse&limit=1", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut stream = resp.bytes_stream();
+
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&first_chunk);
+    assert!(text.contains("event: ready"), "got: {}", text);
+
+    let data_line = text
+        .lines()
+        .find(|l| l.starts_with("data:"))
+        .unwrap()
+        .trim_start_matches("data:")
+        .trim();
+    let ready: Value = serde_json::from_str(data_line).unwrap();
+    let id = ready["id"].as_str().unwrap().to_string();
+
+    // Post first webhook -> delivered and stream should close
+    let post_res = client
+        .post(format!("{}/{}", base, id))
+        .body("only-one")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::ACCEPTED);
+
+    let second_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text2 = String::from_utf8_lossy(&second_chunk);
+    assert!(text2.contains("event: webhook"), "got: {}", text2);
+    assert!(text2.contains("only-one"), "got: {}", text2);
+
+    // Stream must terminate cleanly (None) without waiting for another webhook
+    let end = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap();
+    assert!(end.is_none(), "expected SSE stream to end, got: {:?}", end);
+
+    // Channel itself remains alive for subsequent webhooks
+    let post_res2 = client
+        .post(format!("{}/{}", base, id))
+        .body("second-hook")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res2.status(), StatusCode::ACCEPTED);
+
+    let poll_res = client
+        .get(format!("{}/{}?timeout=0&listen=true", base, id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let body: Value = poll_res.json().await.unwrap();
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(body["requests"][0]["body"], "second-hook");
+}
+
+#[tokio::test]
+async fn websocket_limit_closes_socket_after_n_webhooks() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let (base, _) = spawn_server("memory").await;
+    let ws_url = format!("{}/ws_once?limit=1", base.replacen("http://", "ws://", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // 1. Expect ready message
+    let ready_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ready_val: Value = serde_json::from_str(ready_msg.to_text().unwrap()).unwrap();
+    assert_eq!(ready_val["type"], "ready");
+    assert_eq!(ready_val["id"], "ws_once");
+
+    // 2. Post first webhook
+    let client = reqwest::Client::new();
+    let post_res = client
+        .post(format!("{}/ws_once", base))
+        .body("ws-only-one")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::ACCEPTED);
+
+    // 3. Expect webhook message
+    let wh_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let wh_val: Value = serde_json::from_str(wh_msg.to_text().unwrap()).unwrap();
+    assert_eq!(wh_val["type"], "webhook");
+    assert_eq!(wh_val["data"]["body"], "ws-only-one");
+
+    // 4. Expect normal Close frame immediately after
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match close_msg {
+        WsMessage::Close(Some(frame)) => {
+            assert_eq!(frame.code, CloseCode::Normal);
+        }
+        other => panic!("expected Close(Normal), got: {:?}", other),
+    }
+
+    // 5. Channel remains alive for subsequent webhooks
+    let post_res2 = client
+        .post(format!("{}/ws_once", base))
+        .body("ws-second")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res2.status(), StatusCode::ACCEPTED);
+
+    let poll_res = client
+        .get(format!("{}/ws_once?timeout=0&listen=true", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let body: Value = poll_res.json().await.unwrap();
+    assert_eq!(body["requests"][0]["body"], "ws-second");
+}

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -283,8 +283,17 @@ pub async fn root_handler(
         "url": url,
     });
     let auto_ack = !matches!(query.ack.as_deref(), Some("manual"));
+    let stream_limit = query.limit.map(|l| l.max(1));
 
-    build_sse_response(state, id, ready_payload, query.after, auto_ack).await
+    build_sse_response(
+        state,
+        id,
+        ready_payload,
+        query.after,
+        auto_ack,
+        stream_limit,
+    )
+    .await
 }
 
 pub struct MaybeWs(pub Option<WebSocketUpgrade>);
@@ -357,13 +366,15 @@ pub async fn channel_get_or_webhook(
     }
 
     let auto_ack = !matches!(query.ack.as_deref(), Some("manual"));
+    let stream_limit = query.limit.map(|l| l.max(1));
 
     if let Some(ws_upgrade) = ws {
         let state_clone = state.clone();
         let id_clone = id.clone();
         let after = query.after;
-        return ws_upgrade
-            .on_upgrade(move |socket| handle_ws(socket, state_clone, id_clone, after, auto_ack));
+        return ws_upgrade.on_upgrade(move |socket| {
+            handle_ws(socket, state_clone, id_clone, after, auto_ack, stream_limit)
+        });
     }
 
     if wants_sse(&headers, &query) {
@@ -372,7 +383,15 @@ pub async fn channel_get_or_webhook(
             "id": id,
             "url": url,
         });
-        return build_sse_response(state, id, ready_payload, query.after, auto_ack).await;
+        return build_sse_response(
+            state,
+            id,
+            ready_payload,
+            query.after,
+            auto_ack,
+            stream_limit,
+        )
+        .await;
     }
 
     // HTTP Long-Polling
@@ -403,6 +422,7 @@ async fn build_sse_response(
     ready_payload: serde_json::Value,
     after_seq: Option<u64>,
     auto_ack: bool,
+    limit: Option<usize>,
 ) -> Response {
     let subscription = state
         .relay
@@ -410,7 +430,7 @@ async fn build_sse_response(
         .await;
     let heartbeat = Duration::from_secs(state.config.heartbeat_secs.max(5));
 
-    let stream = async_stream_sse(ready_payload, subscription);
+    let stream = async_stream_sse(ready_payload, subscription, limit);
 
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(heartbeat).text("keepalive"))
@@ -420,11 +440,13 @@ async fn build_sse_response(
 fn async_stream_sse(
     ready_payload: serde_json::Value,
     subscription: ChannelSubscription,
+    limit: Option<usize>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     futures::stream::unfold(
         SseState {
             ready_payload: Some(ready_payload),
             subscription,
+            remaining: limit,
         },
         |mut st| async move {
             if let Some(ready) = st.ready_payload.take() {
@@ -432,7 +454,14 @@ fn async_stream_sse(
                 return Some((Ok(ev), st));
             }
 
+            if st.remaining == Some(0) {
+                return None;
+            }
+
             let req = st.subscription.next_request().await?;
+            if let Some(rem) = &mut st.remaining {
+                *rem = rem.saturating_sub(1);
+            }
             let data = serde_json::to_string(&req).unwrap_or_default();
             let ev = Event::default()
                 .id(req.seq.to_string())
@@ -446,6 +475,7 @@ fn async_stream_sse(
 struct SseState {
     ready_payload: Option<serde_json::Value>,
     subscription: ChannelSubscription,
+    remaining: Option<usize>,
 }
 
 async fn handle_ws(
@@ -454,6 +484,7 @@ async fn handle_ws(
     channel_id: String,
     after_seq: Option<u64>,
     auto_ack: bool,
+    mut remaining: Option<usize>,
 ) {
     let mut subscription = state
         .relay
@@ -483,6 +514,18 @@ async fn handle_ws(
                 let msg = json!({ "type": "webhook", "data": req }).to_string();
                 if socket.send(Message::Text(msg.into())).await.is_err() {
                     break;
+                }
+                if let Some(rem) = &mut remaining {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code::NORMAL,
+                                reason: "limit reached".into(),
+                            })))
+                            .await;
+                        break;
+                    }
                 }
             }
             incoming = socket.recv() => {
